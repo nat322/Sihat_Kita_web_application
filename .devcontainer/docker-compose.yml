@@ -1,0 +1,27 @@
+name: sihatkita-dev
+
+services:
+  dev:
+    image: mcr.microsoft.com/devcontainers/dotnet:10.0
+    volumes: [..:/workspace:cached]
+    command: sleep infinity
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://0.0.0.0:5000
+      ConnectionStrings__Default: Host=db;Database=sihatkita;Username=sihat;Password=devpass
+    depends_on: [db]
+
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: sihatkita
+      POSTGRES_USER: sihat
+      POSTGRES_PASSWORD: devpass
+    volumes: [pgdata-dev:/var/lib/postgresql/data]
+
+  adminer:
+    image: adminer
+    ports: ["8082:8080"]
+
+volumes:
+  pgdata-dev:

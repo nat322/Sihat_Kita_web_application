@@ -1,0 +1,12 @@
+bin/
+obj/
+.vs/
+.vscode/*
+!.vscode/extensions.json
+*.user
+*.suo
+*.swp
+.DS_Store
+Thumbs.db
+.env
+**/wwwroot/uploads/

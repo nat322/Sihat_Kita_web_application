@@ -1,0 +1,16 @@
+{
+  "name": "SihatKita",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "dev",
+  "workspaceFolder": "/workspace",
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/home/vscode/.dotnet/tools"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-dotnettools.csdevkit"]
+    }
+  },
+  "postCreateCommand": "dotnet tool install --global dotnet-ef; if [ -f SihatKita.sln ] || [ -f SihatKita.slnx ]; then dotnet restore; fi",
+  "forwardPorts": [5000, 8082]
+}
