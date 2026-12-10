@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help', 'install', 'login', 'setup', 'deploy', 'urls', 'secret', 'stop-db', 'start-db')]
+    [ValidateSet('help', 'install', 'login', 'setup', 'cicd', 'deploy', 'urls', 'secret', 'stop-db', 'start-db')]
     [string]$Command = 'help',
 
     [Parameter(Position = 1)]
@@ -17,6 +17,10 @@ $Repo = 'sihatkita'
 $Instance = 'sihatkita-db'
 $DbUser = 'sihat'
 $ServiceAccountName = 'sihatkita-run'
+$DeployerName = 'github-deployer'
+$PoolName = 'github'
+$ProviderName = 'github-actions'
+$Workflow = '.github/workflows/deploy.yml'
 
 function Write-Step([string]$Text) {
     Write-Host ""
@@ -52,6 +56,19 @@ function Get-NativeValue([scriptblock]$Block) {
     } finally {
         $ErrorActionPreference = $previous
     }
+}
+
+function Invoke-WithRetry([string]$What, [scriptblock]$Block) {
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        if (Test-NativeOk $Block) {
+            Write-Host "  $What"
+            return
+        }
+        Write-Host "  Waiting for Google Cloud to be ready ($attempt/6)..."
+        Start-Sleep -Seconds 10
+    }
+    & $Block
+    throw "Failed: $What. See the error above."
 }
 
 function Assert-Gcloud {
@@ -105,6 +122,8 @@ Usage:  .\sihatkita-cloud.ps1 <command> [target]
   login            Sign in and choose the Google Cloud project
   setup            One-time setup: APIs, image registry, Cloud SQL, databases,
                    secrets (asks for the DeepSeek API key) and the service account
+  cicd             One-time: let GitHub Actions deploy (no keys stored) and
+                   fill in .github/workflows/deploy.yml
   deploy staging   Build the Docker image, push it and deploy the staging site
   deploy prod      Same, for the production site
   urls             Show both website addresses
@@ -198,7 +217,7 @@ switch ($Command) {
         if (Test-Secret 'deepseek-api-key') {
             Write-Host 'deepseek-api-key already exists. Change it with: .\sihatkita-cloud.ps1 secret deepseek-api-key'
         } else {
-            $key = Read-Secret 'DeepSeek API key (input hidden, Enter to skip for now)'
+            $key = Read-Secret 'DeepSeek API key (hidden: paste with RIGHT-CLICK, then Enter; Enter alone skips)'
             if ($key) { Set-Secret 'deepseek-api-key' $key }
             else { Write-Host 'Skipped. Add it later with: .\sihatkita-cloud.ps1 secret deepseek-api-key' -ForegroundColor Yellow }
         }
@@ -209,13 +228,82 @@ switch ($Command) {
             Assert-LastExit
         }
         foreach ($role in 'roles/cloudsql.client', 'roles/secretmanager.secretAccessor') {
-            if (-not (Test-NativeOk { gcloud projects add-iam-policy-binding $project --member "serviceAccount:$serviceAccount" --role $role --condition=None --quiet })) {
-                throw "Could not grant $role to $serviceAccount. You need Owner access on the project."
-            }
+            Invoke-WithRetry "Granted $role" { gcloud projects add-iam-policy-binding $project --member "serviceAccount:$serviceAccount" --role $role --condition=None --quiet }
         }
 
         Write-Host ''
         Write-Host 'Setup complete. Next: .\sihatkita-cloud.ps1 deploy staging' -ForegroundColor Green
+    }
+
+    'cicd' {
+        Assert-Gcloud
+        $project = Get-Project
+        $projectNumber = Get-NativeValue { gcloud projects describe $project '--format=value(projectNumber)' }
+        if (-not $projectNumber) { throw 'Could not read the project number. Run: .\sihatkita-cloud.ps1 login' }
+
+        $remote = Get-NativeValue { git remote get-url origin }
+        if ($remote -notmatch 'github\.com[:/](?<repo>[^/]+/[^/]+?)(\.git)?$') { throw "Could not read the GitHub repo from git remote: $remote" }
+        $repo = $Matches['repo']
+        if (-not (Test-Path $Workflow)) { throw "$Workflow is missing. Add the workflow files first." }
+
+        $deployer = "$DeployerName@$project.iam.gserviceaccount.com"
+        $runtime = "$ServiceAccountName@$project.iam.gserviceaccount.com"
+        $provider = "projects/$projectNumber/locations/global/workloadIdentityPools/$PoolName/providers/$ProviderName"
+        $principal = "principalSet://iam.googleapis.com/projects/$projectNumber/locations/global/workloadIdentityPools/$PoolName/attribute.repository/$repo"
+
+        Write-Step 'Enabling APIs (IAM Credentials, Security Token Service)'
+        gcloud services enable iamcredentials.googleapis.com sts.googleapis.com
+        Assert-LastExit
+
+        Write-Step 'Workload identity pool'
+        if (Test-NativeOk { gcloud iam workload-identity-pools describe $PoolName --location=global }) {
+            Write-Host 'Already exists.'
+        } else {
+            gcloud iam workload-identity-pools create $PoolName --location=global --display-name='GitHub Actions' --quiet
+            Assert-LastExit
+        }
+
+        Write-Step "GitHub provider (only $repo may sign in)"
+        $flags = [IO.Path]::GetTempFileName()
+        try {
+            $yaml = "--issuer-uri: https://token.actions.githubusercontent.com`n" +
+                    "--attribute-mapping: google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref`n" +
+                    "--attribute-condition: `"assertion.repository=='$repo'`"`n"
+            [IO.File]::WriteAllText($flags, $yaml, (New-Object Text.UTF8Encoding($false)))
+            if (Test-NativeOk { gcloud iam workload-identity-pools providers describe $ProviderName --location=global --workload-identity-pool=$PoolName }) {
+                gcloud iam workload-identity-pools providers update-oidc $ProviderName --location=global --workload-identity-pool=$PoolName "--flags-file=$flags" --quiet
+            } else {
+                gcloud iam workload-identity-pools providers create-oidc $ProviderName --location=global --workload-identity-pool=$PoolName "--flags-file=$flags" --quiet
+            }
+            Assert-LastExit
+        } finally {
+            Remove-Item $flags -Force -ErrorAction SilentlyContinue
+        }
+
+        Write-Step "Deployer service account $DeployerName"
+        if (-not (Test-NativeOk { gcloud iam service-accounts describe $deployer })) {
+            gcloud iam service-accounts create $DeployerName --display-name 'GitHub Actions deployer' --quiet
+            Assert-LastExit
+        }
+        foreach ($role in 'roles/run.admin', 'roles/artifactregistry.writer', 'roles/secretmanager.viewer') {
+            Invoke-WithRetry "Granted $role" { gcloud projects add-iam-policy-binding $project --member "serviceAccount:$deployer" --role $role --condition=None --quiet }
+        }
+        Invoke-WithRetry "Deployer may run the sites as $ServiceAccountName" { gcloud iam service-accounts add-iam-policy-binding $runtime --member "serviceAccount:$deployer" --role roles/iam.serviceAccountUser --quiet }
+        Invoke-WithRetry "GitHub repo $repo may act as $DeployerName" { gcloud iam service-accounts add-iam-policy-binding $deployer --member $principal --role roles/iam.workloadIdentityUser --quiet }
+
+        Write-Step "Filling in $Workflow"
+        $text = [IO.File]::ReadAllText((Resolve-Path $Workflow))
+        $text = $text -replace '(?m)^(\s*PROJECT_ID:).*$', "`$1 $project"
+        $text = $text -replace '(?m)^(\s*REGION:).*$', "`$1 $Region"
+        $text = $text -replace '(?m)^(\s*WIF_PROVIDER:).*$', "`$1 $provider"
+        $text = $text -replace '(?m)^(\s*DEPLOYER_SA:).*$', "`$1 $deployer"
+        [IO.File]::WriteAllText((Resolve-Path $Workflow), $text, (New-Object Text.UTF8Encoding($false)))
+
+        Write-Host ''
+        Write-Host 'CI/CD connected. Commit and push the workflow files:' -ForegroundColor Green
+        Write-Host '  git add .github sihatkita-cloud.ps1'
+        Write-Host '  git commit -m "Add CI/CD with GitHub Actions"'
+        Write-Host '  git push'
     }
 
     'deploy' {
@@ -277,7 +365,7 @@ switch ($Command) {
     'secret' {
         Assert-Gcloud
         if (-not $Target) { throw 'Name the secret, e.g. .\sihatkita-cloud.ps1 secret deepseek-api-key' }
-        $value = Read-Secret "New value for $Target (input hidden)"
+        $value = Read-Secret "New value for $Target (hidden: paste with RIGHT-CLICK, then Enter)"
         if (-not $value) { throw 'Empty value. Nothing changed.' }
         Set-Secret $Target $value
         Write-Host "Saved. Redeploy so the sites pick it up: .\sihatkita-cloud.ps1 deploy staging" -ForegroundColor Green

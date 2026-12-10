@@ -305,6 +305,40 @@ The cloud uses the same setting names as `docker-compose.yml`, so the code never
 
 ---
 
-## 3. GitHub
+## 3. GitHub and CI/CD
 
-Coming soon: repository setup, branch rules (`main`, `staging`, `feature/<name>-<task>`), pull requests and the CI/CD pipeline that runs section 2's deploys automatically.
+Repository: `github.com/zl0465/HCI_Sihat_Kita_web_application`. Branches: `main` (production), `staging` (shared testing) and short-lived `feature/<name>-<task>` branches.
+
+### 3.1 Daily workflow
+
+```powershell
+git checkout staging
+git pull
+git checkout -b feature/yongsoon-equipment-request
+# ... work, then:
+git add .
+git commit -m "Add equipment request page"
+git push -u origin feature/yongsoon-equipment-request
+```
+
+Then open a **pull request into `staging`** on GitHub. Pull `staging` into your branch every couple of days so conflicts stay small.
+
+### 3.2 What GitHub Actions does
+
+| Workflow | Runs when | What it does |
+| --- | --- | --- |
+| `ci.yml` | A pull request into `staging` or `main` | Builds the app and the Docker image. A red X means do not merge |
+| `deploy.yml` | A push or merge into `staging` | Deploys the staging website |
+| `deploy.yml` | A push or merge into `main` | Deploys the production website |
+
+Results: the **Actions** tab on GitHub. A finished deploy shows the website address in its summary.
+
+### 3.3 One-time setup (Nathaniel)
+
+GitHub signs in to Google Cloud with Workload Identity Federation: Google trusts GitHub's own login token for this one repository, so no key is stored anywhere and no GitHub admin rights are needed.
+
+1. Put the workflow files in `.github/workflows/` (`ci.yml`, `deploy.yml`).
+2. Run `.\sihatkita-cloud.ps1 cicd`. It connects the repo to Google Cloud and fills in the settings at the top of `deploy.yml`.
+3. Commit and push. The push to `main` runs the first deploy.
+
+If the repository is renamed or moved to another account, run `.\sihatkita-cloud.ps1 cicd` again, since the trust is tied to the repo name.

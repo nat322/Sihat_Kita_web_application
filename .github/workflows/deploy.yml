@@ -1,0 +1,72 @@
+name: Deploy
+
+on:
+  push:
+    branches: [staging, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: sihatkita
+  REGION: asia-southeast1
+  WIF_PROVIDER: projects/442194482023/locations/global/workloadIdentityPools/github/providers/github-actions
+  DEPLOYER_SA: github-deployer@sihatkita.iam.gserviceaccount.com
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+      ASPNET_ENV: ${{ github.ref_name == 'main' && 'Production' || 'Staging' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: dotnet build SihatKita/SihatKita.csproj -c Release
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push image
+        run: |
+          IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/sihatkita/sihatkita:$TARGET-${GITHUB_SHA::7}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Deploy to Cloud Run
+        run: |
+          SECRETS="ConnectionStrings__Default=db-conn-$TARGET:latest"
+          if gcloud secrets describe deepseek-api-key --project "$PROJECT_ID" > /dev/null 2>&1; then
+            SECRETS="$SECRETS,DeepSeek__ApiKey=deepseek-api-key:latest"
+          fi
+          gcloud run deploy "sihatkita-$TARGET" \
+            --project "$PROJECT_ID" \
+            --image "$IMAGE" \
+            --region "$REGION" \
+            --service-account "sihatkita-run@$PROJECT_ID.iam.gserviceaccount.com" \
+            --add-cloudsql-instances "$PROJECT_ID:$REGION:sihatkita-db" \
+            --set-secrets "$SECRETS" \
+            --set-env-vars "ASPNETCORE_ENVIRONMENT=$ASPNET_ENV" \
+            --allow-unauthenticated \
+            --memory 512Mi \
+            --max-instances 2 \
+            --quiet
+          URL=$(gcloud run services describe "sihatkita-$TARGET" --project "$PROJECT_ID" --region "$REGION" --format='value(status.url)')
+          echo "### Deployed sihatkita-$TARGET: $URL" >> "$GITHUB_STEP_SUMMARY"
