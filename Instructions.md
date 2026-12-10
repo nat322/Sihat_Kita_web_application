@@ -74,15 +74,25 @@ To look at your data: http://localhost:8082 (Adminer) → System **PostgreSQL**,
 
 ## 4. `sihatkita.ps1` commands
 
+Run these in PowerShell, in the project folder:
+
 | Command | What it does |
 | --- | --- |
-| `setup` | First-time setup, safe to run again |
-| `check` | Shows what is installed and running |
-| `open` | Opens VS Code |
-| `up` / `down` | Runs / stops the app like production on http://localhost:8080 |
-| `logs` | Shows the app's logs |
-| `migrate AddEquipment` | Adds a migration from PowerShell instead of the container |
-| `reset-dev` | Wipes your local dev database (close VS Code first) |
+| `.\sihatkita.ps1 setup` | First-time setup, safe to run again |
+| `.\sihatkita.ps1 check` | Shows what is installed and running |
+| `.\sihatkita.ps1 open` | Opens VS Code |
+| `.\sihatkita.ps1 up` | Runs the app like production on http://localhost:8080 |
+| `.\sihatkita.ps1 down` | Stops it |
+| `.\sihatkita.ps1 logs` | Shows the app's logs |
+| `.\sihatkita.ps1 migrate AddEquipment` | Adds a migration called `AddEquipment` from PowerShell instead of the container |
+| `.\sihatkita.ps1 reset-dev` | Wipes your local dev database (close VS Code first) |
+
+Example, checking everything is ready:
+
+```powershell
+cd D:\Projects\Sihat_Kita_web_application
+.\sihatkita.ps1 check
+```
 
 ## 5. Rules
 
