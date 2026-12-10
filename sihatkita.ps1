@@ -1,11 +1,13 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help', 'install', 'check', 'init', 'open', 'env', 'up', 'down', 'logs', 'status', 'migrate', 'reset', 'reset-dev')]
+    [ValidateSet('help', 'setup', 'check', 'open', 'up', 'down', 'logs', 'status', 'migrate', 'reset', 'reset-dev')]
     [string]$Command = 'help',
 
     [Parameter(Position = 1)]
-    [string]$Name
+    [string]$Name,
+
+    [switch]$InstallOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +15,12 @@ Set-Location -Path $PSScriptRoot
 
 $DevCompose = '.devcontainer/docker-compose.yml'
 $Project = 'SihatKita'
+$DockerExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+$Tools = [ordered]@{
+    git    = 'Git.Git'
+    docker = 'Docker.DockerDesktop'
+    code   = 'Microsoft.VisualStudioCode'
+}
 
 function Write-Step([string]$Text) {
     Write-Host ""
@@ -27,14 +35,6 @@ function Assert-LastExit {
     if ($LASTEXITCODE -ne 0) { throw "Command failed (exit code $LASTEXITCODE)." }
 }
 
-function Confirm-Action([string]$Question) {
-    (Read-Host "$Question [y/N]") -match '^(y|yes)$'
-}
-
-function Test-ProjectExists {
-    (Test-Path "$Project.sln") -or (Test-Path "$Project.slnx")
-}
-
 function Test-NativeOk([scriptblock]$Block) {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -46,137 +46,174 @@ function Test-NativeOk([scriptblock]$Block) {
     }
 }
 
-function Assert-Docker {
-    if (-not (Test-Tool 'docker')) { throw 'Docker is not installed. Run: .\sihatkita.ps1 install' }
-    if (-not (Test-NativeOk { docker info })) { throw 'Docker Desktop is not running. Start it and wait until it says Running.' }
+function Confirm-Action([string]$Question) {
+    (Read-Host "$Question [y/N]") -match '^(y|yes)$'
 }
 
-function Invoke-InDev([string]$Bash) {
-    docker compose -f $DevCompose run --rm --user vscode --workdir /workspace dev bash -lc $Bash
-    Assert-LastExit
+function Test-Admin {
+    ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Update-SessionPath {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+}
+
+function Test-ProjectExists {
+    (Test-Path "$Project.sln") -or (Test-Path "$Project.slnx")
+}
+
+function Test-DockerRunning {
+    (Test-Tool 'docker') -and (Test-NativeOk { docker info })
+}
+
+function Assert-Docker {
+    if (-not (Test-Tool 'docker')) { throw 'Docker is not installed. Run: .\sihatkita.ps1 setup' }
+    if (-not (Test-DockerRunning)) { throw 'Docker Desktop is not running. Start it and wait until it says Engine running.' }
+}
+
+function Start-DockerDesktop {
+    if (Test-DockerRunning) { return }
+    if (-not (Test-Path $DockerExe)) { throw 'Docker Desktop is not installed. Run: .\sihatkita.ps1 setup' }
+    Write-Host 'Starting Docker Desktop (first start can take a minute; accept the terms if asked)...'
+    Start-Process $DockerExe
+    for ($i = 0; $i -lt 36; $i++) {
+        Start-Sleep -Seconds 5
+        if (Test-DockerRunning) { Write-Host 'Docker is running.' -ForegroundColor Green; return }
+    }
+    throw 'Docker Desktop did not start within 3 minutes. Open it manually, wait for "Engine running", then run setup again.'
+}
+
+function New-LocalPassword {
+    $chars = [char[]](48..57 + 65..90 + 97..122)
+    -join (1..20 | ForEach-Object { $chars | Get-Random })
 }
 
 function Initialize-Env {
-    if (Test-Path '.env') { return $true }
-    Copy-Item '.env.example' '.env'
-    Write-Host 'Created .env from .env.example.' -ForegroundColor Yellow
-    Write-Host 'Open .env, set DB_PASSWORD (and DEEPSEEK_API_KEY if you have one), then run this again.' -ForegroundColor Yellow
-    return $false
+    if (Test-Path '.env') { return }
+    $text = (Get-Content '.env.example' -Raw) -replace '(?m)^DB_PASSWORD=.*$', "DB_PASSWORD=$(New-LocalPassword)"
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot '.env'), $text, (New-Object Text.UTF8Encoding($false)))
+    Write-Host 'Created .env with a random local database password.' -ForegroundColor Green
+}
+
+function Install-Missing {
+    $missing = @($Tools.Keys | Where-Object { -not (Test-Tool $_) })
+    $needWsl = -not (Test-NativeOk { wsl --status })
+    if (-not $missing -and -not $needWsl) { return $false }
+
+    if (-not (Test-Tool 'winget')) { throw 'winget is missing. Update "App Installer" from the Microsoft Store, then run setup again.' }
+
+    if (-not (Test-Admin)) {
+        Write-Host 'Some tools are missing. A new Administrator window will open to install them (click Yes).' -ForegroundColor Yellow
+        Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" setup -InstallOnly"
+        exit
+    }
+
+    if ($needWsl) {
+        Write-Step 'Installing WSL2'
+        wsl --install --no-distribution | Out-Host
+    }
+    foreach ($tool in $missing) {
+        Write-Step "Installing $tool"
+        winget install -e --id $Tools[$tool] --accept-package-agreements --accept-source-agreements | Out-Host
+    }
+    Update-SessionPath
+    return $true
 }
 
 function Show-Help {
     Write-Host @'
-SihatKita Docker helper
+SihatKita helper
 
 Usage:  .\sihatkita.ps1 <command> [name]
 
-  install     Install WSL2, Docker Desktop, VS Code, Git and the Dev Containers extension
-  check       Show what is installed and whether Docker is running
-  init        Create the Razor Pages project inside the container (Nathaniel, once)
-  open        Open the project in VS Code, then choose "Reopen in Container"
-  env         Create .env from .env.example
-  up          Build and run app + database + Adminer (http://localhost:8080)
-  down        Stop the production-like setup
-  logs        Follow the app's logs (Ctrl + C to stop following)
-  status      List running containers for both setups
-  migrate X   Add migration X and apply it to the dev database
-  reset       Delete the production-like database (all local data)
-  reset-dev   Delete the dev container database (all local data)
-
-If Windows blocks the script, run it once with:
-  powershell -ExecutionPolicy Bypass -File .\sihatkita.ps1 <command>
+  setup       Everything for a new laptop: installs missing tools, starts Docker,
+              creates .env, downloads the dev images and opens VS Code
+  check       Show what is installed and running
+  open        Open the project in VS Code (then: Reopen in Container)
+  up          Run the app like production on http://localhost:8080
+  down        Stop it
+  logs        Follow the app's logs
+  status      List running containers
+  migrate X   Add database migration X and apply it, e.g. migrate AddEquipment
+  reset       Delete the local production-like database (asks first)
+  reset-dev   Delete the dev container database (asks first)
 '@
 }
 
 switch ($Command) {
-    'help' {
-        Show-Help
-    }
+    'help' { Show-Help }
 
-    'install' {
-        if (-not (Test-Tool 'winget')) { throw 'winget is missing. Update "App Installer" from the Microsoft Store, then try again.' }
-        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        if (-not $isAdmin) { throw 'Run PowerShell as Administrator for install (WSL2 needs it).' }
-        if (-not (Confirm-Action 'Install WSL2, Docker Desktop, VS Code and Git?')) { return }
+    'setup' {
+        Write-Step 'Checking tools (WSL2, Git, Docker Desktop, VS Code)'
+        $installed = Install-Missing
+        if ($InstallOnly) {
+            Write-Host ''
+            Write-Host 'Install finished. RESTART your PC, then open a normal PowerShell in the project folder and run:' -ForegroundColor Green
+            Write-Host '  .\sihatkita.ps1 setup'
+            Read-Host 'Press Enter to close'
+            return
+        }
+        if ($installed) {
+            Write-Host 'Restart your PC, then run .\sihatkita.ps1 setup again.' -ForegroundColor Yellow
+            return
+        }
+        Write-Host 'All tools installed.' -ForegroundColor Green
 
-        Write-Step 'WSL2'
-        if (Test-NativeOk { wsl --status }) { Write-Host 'WSL2 already installed.' } else { wsl --install }
-
-        foreach ($id in 'Docker.DockerDesktop', 'Microsoft.VisualStudioCode', 'Git.Git') {
-            Write-Step $id
-            winget install -e --id $id --accept-package-agreements --accept-source-agreements
+        Write-Step 'VS Code extensions'
+        $extensions = @(code --list-extensions)
+        foreach ($ext in 'ms-vscode-remote.remote-containers', 'ms-dotnettools.csdevkit') {
+            if ($extensions -contains $ext) { Write-Host "  $ext already installed" }
+            else { code --install-extension $ext | Out-Null; Write-Host "  Installed $ext" }
         }
 
-        Write-Step 'Dev Containers extension'
-        if (Test-Tool 'code') {
-            code --install-extension ms-vscode-remote.remote-containers
-        } else {
-            Write-Host 'Open a new PowerShell window after restarting and run:' -ForegroundColor Yellow
-            Write-Host '  code --install-extension ms-vscode-remote.remote-containers'
-        }
+        Write-Step 'Docker Desktop'
+        Start-DockerDesktop
 
+        Write-Step 'Local settings (.env)'
+        Initialize-Env
+
+        Write-Step 'Downloading the dev container images (first time only, a few minutes)'
+        docker compose -f $DevCompose pull
+        Assert-LastExit
+
+        Write-Step 'Opening VS Code'
+        code .
         Write-Host ''
-        Write-Host 'Done. Restart your computer, start Docker Desktop, then run: .\sihatkita.ps1 check' -ForegroundColor Green
+        Write-Host 'Setup complete.' -ForegroundColor Green
+        Write-Host 'In VS Code, click "Reopen in Container" in the pop-up (or F1 > Dev Containers: Reopen in Container).'
     }
 
     'check' {
         Write-Step 'Tools'
-        foreach ($tool in 'docker', 'git', 'code', 'wsl') {
-            if (Test-Tool $tool) { Write-Host "  [ok]      $tool" -ForegroundColor Green }
-            else { Write-Host "  [missing] $tool" -ForegroundColor Red }
+        $wsl = Test-NativeOk { wsl --status }
+        Write-Host ("  {0,-10} {1}" -f $(if ($wsl) { '[ok]' } else { '[missing]' }), 'wsl')
+        foreach ($tool in $Tools.Keys) {
+            Write-Host ("  {0,-10} {1}" -f $(if (Test-Tool $tool) { '[ok]' } else { '[missing]' }), $tool)
         }
-
         Write-Step 'Docker'
-        if (Test-Tool 'docker') {
-            docker --version
-            docker compose version
-            if (Test-NativeOk { docker info }) { Write-Host '  Docker Desktop is running.' -ForegroundColor Green }
-            else { Write-Host '  Docker Desktop is NOT running. Start it first.' -ForegroundColor Red }
-        }
-
+        if (Test-DockerRunning) { Write-Host '  Docker Desktop is running.' -ForegroundColor Green }
+        else { Write-Host '  Docker Desktop is NOT running.' -ForegroundColor Red }
         Write-Step 'Project'
-        if (Test-ProjectExists) { Write-Host "  [ok]      $Project solution found" -ForegroundColor Green }
-        else { Write-Host "  [missing] $Project solution (run: .\sihatkita.ps1 init)" -ForegroundColor Yellow }
-        if (Test-Path '.env') { Write-Host '  [ok]      .env' -ForegroundColor Green }
-        else { Write-Host '  [missing] .env (run: .\sihatkita.ps1 env)' -ForegroundColor Yellow }
-    }
-
-    'init' {
-        Assert-Docker
-        if (Test-ProjectExists) { throw "$Project already exists. Nothing to do." }
-
-        Write-Step 'Creating the Razor Pages project inside the container (first run downloads images)'
-        Invoke-InDev 'dotnet new sln -n SihatKita && dotnet new webapp -n SihatKita -o SihatKita && dotnet sln add SihatKita/SihatKita.csproj && dotnet add SihatKita package Npgsql.EntityFrameworkCore.PostgreSQL --version 10.* && dotnet add SihatKita package Microsoft.EntityFrameworkCore.Design --version 10.* && dotnet new gitignore && echo .env >> .gitignore'
-
-        Write-Host ''
-        Write-Host 'Project created.' -ForegroundColor Green
-        Write-Host 'Next: add the database code to SihatKita/Program.cs (Instructions.md, section 1.3 steps 4-5).'
+        Write-Host ("  {0,-10} {1}" -f $(if (Test-ProjectExists) { '[ok]' } else { '[missing]' }), "$Project solution")
+        Write-Host ("  {0,-10} {1}" -f $(if (Test-Path '.env') { '[ok]' } else { '[missing]' }), '.env (run setup)')
     }
 
     'open' {
-        if (-not (Test-Tool 'code')) { throw 'VS Code is not installed. Run: .\sihatkita.ps1 install' }
+        if (-not (Test-Tool 'code')) { throw 'VS Code is not installed. Run: .\sihatkita.ps1 setup' }
         code .
-        Write-Host 'In VS Code: press F1 and choose "Dev Containers: Reopen in Container".' -ForegroundColor Yellow
-    }
-
-    'env' {
-        if (Test-Path '.env') { Write-Host '.env already exists.' } else { [void](Initialize-Env) }
+        Write-Host 'In VS Code: click "Reopen in Container" (or F1 > Dev Containers: Reopen in Container).' -ForegroundColor Yellow
     }
 
     'up' {
-        Assert-Docker
-        if (-not (Test-ProjectExists)) { throw "No $Project project yet. Run: .\sihatkita.ps1 init" }
-        if (-not (Initialize-Env)) { return }
-
+        Start-DockerDesktop
+        Initialize-Env
         Write-Step 'Building and starting app, database and Adminer'
         docker compose up --build -d
         Assert-LastExit
-
         Write-Host ''
         Write-Host 'Running:' -ForegroundColor Green
         Write-Host '  App      http://localhost:8080'
-        Write-Host '  Adminer  http://localhost:8081  (server: db, user: sihat, password: DB_PASSWORD from .env)'
-        Write-Host 'Logs: .\sihatkita.ps1 logs    Stop: .\sihatkita.ps1 down'
+        Write-Host '  Adminer  http://localhost:8081  (server: db, user: sihat, password: DB_PASSWORD in .env)'
     }
 
     'down' {
@@ -200,24 +237,23 @@ switch ($Command) {
 
     'migrate' {
         Assert-Docker
-        if (-not (Test-ProjectExists)) { throw "No $Project project yet. Run: .\sihatkita.ps1 init" }
-        if ($Name -notmatch '^[A-Za-z][A-Za-z0-9_]*$') { throw 'Give a migration name, e.g. .\sihatkita.ps1 migrate AddEquipmentLoans' }
-
+        if ($Name -notmatch '^[A-Za-z][A-Za-z0-9_]*$') { throw 'Give a migration name, e.g. .\sihatkita.ps1 migrate AddEquipment' }
         Write-Step "Adding migration $Name and updating the dev database"
-        Invoke-InDev ('export PATH=$PATH:$HOME/.dotnet/tools && (dotnet tool install --global dotnet-ef > /dev/null 2>&1 || true) && dotnet ef migrations add ' + $Name + ' --project SihatKita && dotnet ef database update --project SihatKita')
+        docker compose -f $DevCompose run --rm --user vscode --workdir /workspace dev bash -lc ('export PATH=$PATH:$HOME/.dotnet/tools && (dotnet tool install --global dotnet-ef > /dev/null 2>&1 || true) && dotnet ef migrations add ' + $Name + ' --project SihatKita && dotnet ef database update --project SihatKita')
+        Assert-LastExit
         Write-Host "Migration $Name added. Commit the new files in SihatKita/Migrations." -ForegroundColor Green
     }
 
     'reset' {
         Assert-Docker
-        if (-not (Confirm-Action 'Delete the production-like database and ALL its local data?')) { return }
+        if (-not (Confirm-Action 'Delete the local production-like database and ALL its data?')) { return }
         docker compose down -v
         Assert-LastExit
     }
 
     'reset-dev' {
         Assert-Docker
-        if (-not (Confirm-Action 'Delete the dev container database and ALL its local data? (Close VS Code first.)')) { return }
+        if (-not (Confirm-Action 'Delete the dev container database and ALL its data? (Close VS Code first.)')) { return }
         docker compose -f $DevCompose down -v
         Assert-LastExit
     }

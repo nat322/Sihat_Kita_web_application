@@ -311,7 +311,7 @@ switch ($Command) {
         if ($Target -notin 'staging', 'prod') { throw 'Choose a target: .\sihatkita-cloud.ps1 deploy staging   (or prod)' }
         if (-not (Test-Tool 'docker')) { throw 'Docker is not installed.' }
         if (-not (Test-NativeOk { docker info })) { throw 'Docker Desktop is not running. Start it first.' }
-        if (-not ((Test-Path 'SihatKita.sln') -or (Test-Path 'SihatKita.slnx'))) { throw 'No SihatKita project yet. Run: .\sihatkita.ps1 init' }
+        if (-not ((Test-Path 'SihatKita.sln') -or (Test-Path 'SihatKita.slnx'))) { throw 'No SihatKita project found in this folder.' }
 
         $project = Get-Project
         $connection = "${project}:${Region}:${Instance}"
