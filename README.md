@@ -6,8 +6,8 @@ CT050-3-2 Web Applications (WAPP) group assignment, Asia Pacific University.
 
 | Environment | Link |
 | --- | --- |
-| Production | [ADD PROD URL] |
-| Staging | [ADD STAGING URL] |
+| Production | [https://sihatkita-prod-442194482023.asia-southeast1.run.app] |
+| Staging | [https://sihatkita-staging-442194482023.asia-southeast1.run.app] |
 
 ## The problem
 
